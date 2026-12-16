@@ -235,6 +235,32 @@ def preflight_registered_photos(graph,cfg,root):
     return verified
 
 
+def meta_failure(stage, error):
+    # Public runner: never print Graph response bodies, IDs, exception strings,
+    # credentials or arbitrary status data. Report one fixed remediation category.
+    stage = stage if stage in {'identity', 'media-preflight', 'daily'} else 'unknown'
+    status = error.status if type(error.status) is int and 100 <= error.status <= 599 else None
+    code = error.code if type(error.code) is int and 0 <= error.code < 100000 else None
+    if code == 190:
+        category = 'credential'
+    elif code in (10, 200) or status == 403:
+        category = 'permission'
+    elif status == 429 or code in (4, 17, 32, 613):
+        category = 'rate-limit'
+    elif status and status >= 500 or error.code == 'transport':
+        category = 'service-or-transport'
+    else:
+        category = 'request'
+    return ('Meta API bloccata; stage=' + stage + '; category=' + category +
+            '; http=' + (str(status) if status is not None else 'unknown') +
+            '; code=' + (str(code) if code is not None else 'unknown') +
+            '; ambiguous=' + ('yes' if error.ambiguous is True else 'no'))
+
+
+class PublicMetaFailure(Exception):
+    pass
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--root',type=Path,default=engine.ROOT)
@@ -254,6 +280,7 @@ def main():
     public_approved=os.environ.get('BC_PUBLIC_RUNNER_APPROVED')=='true'
     state.assert_repository(public_approved=public_approved)
     state.acquire()
+    stage='identity'
     try:
         cfg=engine.read_json(root/'config.json')
         if cfg.get('cloud_repository')!=repo:
@@ -264,7 +291,9 @@ def main():
             raise ValueError('Identità cloud Meta non corrispondente agli asset BC autorizzati')
         engine.check_credential_dates(cfg.get('cloud_credentials_metadata',{}))
         if args.media_preflight:
+            stage='media-preflight'
             preflight_registered_photos(graph,cfg,root)
+        stage='daily'
         result=engine.run(root,graph=graph,allow_publishing=not args.read_only)
         state.checkpoint('complete',release=True)
         summary=os.environ.get('GITHUB_STEP_SUMMARY')
@@ -273,17 +302,22 @@ def main():
             body='BC Organic: '+result+'\n\nReport operativo conservato nello stato cifrato. Nessuna metrica o calendario privato nei log pubblici.' if public_approved else report.read_text(encoding='utf8')
             Path(summary).write_text(body,encoding='utf8')
         return 2 if result.startswith('blocked') or result=='partial' else 0
-    except Exception:
+    except Exception as error:
         # If final persistence cannot be acknowledged, retain the remote intent
         # and lease. The next run cannot silently retry an ambiguous operation.
         try:state.checkpoint('failed',release=True)
         except DurabilityError:pass
+        if isinstance(error,engine.MetaError):
+            raise PublicMetaFailure(meta_failure(stage,error)) from None
         raise
 
 
 if __name__=='__main__':
     try:
         raise SystemExit(main())
+    except PublicMetaFailure as error:
+        print(str(error),flush=True)
+        raise SystemExit(1) from None
     except Exception as error:
         print('Cloud interrotto: '+type(error).__name__+'; controllare stato e log sanificati.',flush=True)
         raise SystemExit(1)

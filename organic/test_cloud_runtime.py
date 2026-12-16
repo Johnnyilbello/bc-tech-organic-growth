@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import engine as e
-from cloud_runtime import GitHubState, DurableGraph, DurabilityError, seed_document, preflight_registered_photos
+from cloud_runtime import GitHubState, DurableGraph, DurabilityError, seed_document, preflight_registered_photos, meta_failure
 
 
 class MemoryGitHub:
@@ -30,6 +30,22 @@ class MemoryGitHub:
 
 
 class CloudTests(unittest.TestCase):
+    def test_meta_diagnostics_disambiguate_and_do_not_disclose(self):
+        for stage, error, category in [
+            ('identity', e.MetaError(190, 401), 'credential'),
+            ('media-preflight', e.MetaError(10, 403), 'permission'),
+            ('daily', e.MetaError(4, 429), 'rate-limit'),
+            ('daily', e.MetaError('transport', None, ambiguous=True), 'service-or-transport'),
+        ]:
+            with self.subTest(stage=stage):
+                line = meta_failure(stage,error)
+                self.assertIn('stage='+stage,line)
+                self.assertIn('category='+category,line)
+        line = meta_failure('private account id 987654',e.MetaError('secret=https://example.test/abc','secret-status'))
+        self.assertIn('stage=unknown; category=request; http=unknown; code=unknown',line)
+        for text in ['secret','987654','example.test']:
+            self.assertNotIn(text,line)
+
     def test_media_preflight_is_read_only_and_preserves_jobs(self):
         cfg={'page_id':'10','meta_photo_staging_enabled':True,'meta_photo_assets':{
             'photo':{'page_id':'10','visual_checked':True,'sha256':'a'*64}}}
